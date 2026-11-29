@@ -28,7 +28,11 @@ WEBHOOK_URL = f"{RENDER_URL}/{TOKEN}"
 bot.remove_webhook()
 bot.set_webhook(url=WEBHOOK_URL)
 
-# Global storage សម្រាប់ເກັບ Link MP3 និង message_id តាម chat_id
+# ដាក់ Custom Emoji ID របស់អ្នកនៅត្រង់នេះ (យកពី bot ឆែក emoji id លើ Telegram)
+CUSTOM_CHECK_EMOJI_ID = "5368324170671202286"
+CHECK_EMOJI = f'<tg-emoji emoji-id="{CUSTOM_CHECK_EMOJI_ID}">✅</tg-emoji>'
+
+# Global storage សម្រាប់រក្សាទុក Link MP3 និង message_id តាម chat_id
 temp_music_storage = {}
 last_bot_messages = {}
 
@@ -54,12 +58,12 @@ def callback_query(call):
     try:
         msg_id = call.message.message_id
         chat_id = call.message.chat.id
-        
+
         if msg_id in temp_music_storage:
             music_url = temp_music_storage[msg_id]
-            
+
             bot.answer_callback_query(call.id, "🎵 កំពុងទាញយក MP3...")
-            
+
             headers = {"User-Agent": "Mozilla/5.0"}
             music_resp = requests.get(music_url, headers=headers, timeout=20)
             with open("music.mp3", "wb") as f:
@@ -76,23 +80,29 @@ def callback_query(call):
                 bot.send_audio(
                     chat_id,
                     audio,
-                    caption="🎵 តន្ត្រី TikTok មកហើយ!\n\nDownloaded via: @badking_downloader_bot",
-                    title="TikTok Audio"
+                    caption=(
+                        f"{CHECK_EMOJI} តន្ត្រី TikTok មកហើយ!\n\n"
+                        "Downloaded via: @badking_downloader_bot"
+                    ),
+                    parse_mode="HTML",
+                    title="TikTok Audio",
                 )
 
             if os.path.exists("music.mp3"):
                 os.remove("music.mp3")
-                
+
             del temp_music_storage[msg_id]
         else:
-            bot.answer_callback_query(call.id, "❌ រកមិនឃើញតន្ត្រីសម្រាប់វីដេអូនេះទេ!", show_alert=True)
+            bot.answer_callback_query(
+                call.id, "❌ រកមិនឃើញតន្ត្រីសម្រាប់វីដេអូនេះទេ!", show_alert=True
+            )
     except Exception as e:
         bot.answer_callback_query(call.id, f"❌ មានបញ្ហា: {str(e)}", show_alert=True)
 
 
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
-    text = message.text
+    text = message.text or ""
     chat_id = message.chat.id
 
     if (
@@ -126,13 +136,15 @@ def handle_message(message):
             # ១. ករណីជា Link TikTok
             if "tiktok.com" in target_url or "vt.tiktok.com" in target_url:
                 api_res = requests.get(
-                    f"https://www.tikwm.com/api/?url={target_url}", headers=headers, timeout=15
+                    f"https://www.tikwm.com/api/?url={target_url}",
+                    headers=headers,
+                    timeout=15,
                 ).json()
 
                 if "data" in api_res:
                     data = api_res["data"]
-                    
-                    # ករណីជារូបភាព TikTok (Photo Slides) - Download ចូល server សិន ទើបផ្ញើចេញ
+
+                    # ករណីជារូបភាព TikTok (Photo Slides)
                     if "images" in data and data["images"]:
                         image_urls = data["images"]
                         bot.edit_message_text(
@@ -143,31 +155,36 @@ def handle_message(message):
 
                         media_group = []
                         downloaded_files = []
-                        
+
                         for i, img_url in enumerate(image_urls[:10]):
-                            img_resp = requests.get(img_url, headers=headers, timeout=15)
+                            img_resp = requests.get(
+                                img_url, headers=headers, timeout=15
+                            )
                             file_name = f"temp_img_{i}.jpg"
                             with open(file_name, "wb") as f:
                                 f.write(img_resp.content)
                             downloaded_files.append(file_name)
 
                             with open(file_name, "rb") as photo:
+                                photo_bytes = photo.read()
                                 if i == 0:
                                     media_group.append(
                                         telebot.types.InputMediaPhoto(
-                                            photo.read(),
+                                            photo_bytes,
                                             caption=(
-                                                "✅ រូបភាព TikTok មកហើយ!\n\n"
+                                                f"{CHECK_EMOJI} រូបភាព TikTok មកហើយ!\n\n"
                                                 "Downloaded via: @badking_downloader_bot"
                                             ),
+                                            parse_mode="HTML",
                                         )
                                     )
                                 else:
-                                    media_group.append(telebot.types.InputMediaPhoto(photo.read()))
+                                    media_group.append(
+                                        telebot.types.InputMediaPhoto(photo_bytes)
+                                    )
 
                         bot.send_media_group(chat_id, media_group)
-                        
-                        # លុប file ក្នុង server វិញក្រោយផ្ញើរួច
+
                         for f in downloaded_files:
                             if os.path.exists(f):
                                 os.remove(f)
@@ -180,14 +197,20 @@ def handle_message(message):
                         video_download_url = data.get("hdplay") or data["play"]
                         music_url = data.get("music", "")
 
-                        vid_resp = requests.get(video_download_url, headers=headers, timeout=20)
+                        vid_resp = requests.get(
+                            video_download_url, headers=headers, timeout=20
+                        )
                         with open("tiktok_video.mp4", "wb") as f:
                             f.write(vid_resp.content)
 
                         markup = None
                         if music_url:
                             markup = telebot.types.InlineKeyboardMarkup()
-                            markup.add(telebot.types.InlineKeyboardButton("🎵 Open Music", callback_data="get_music"))
+                            markup.add(
+                                telebot.types.InlineKeyboardButton(
+                                    "🎵 Open Music", callback_data="get_music"
+                                )
+                            )
 
                         with open("tiktok_video.mp4", "rb") as video:
                             sent_video = bot.send_video(
@@ -197,12 +220,13 @@ def handle_message(message):
                                 width=720,
                                 height=1280,
                                 caption=(
-                                    "✅ វីដេអូ TikTok មកហើយ!\n\n"
+                                    f"{CHECK_EMOJI} វីដេអូ TikTok មកហើយ!\n\n"
                                     "Downloaded via: @badking_downloader_bot"
                                 ),
-                                reply_markup=markup
+                                parse_mode="HTML",
+                                reply_markup=markup,
                             )
-                        
+
                         temp_music_storage[sent_video.message_id] = music_url
                         last_bot_messages[chat_id] = sent_video.message_id
 
@@ -214,7 +238,9 @@ def handle_message(message):
 
             # ២. ករណី Facebook Video / Reels
             elif "facebook.com" in target_url or "fb.watch" in target_url:
-                cookie_file_path = "/tmp/cookies.txt" if os.path.exists("/tmp/cookies.txt") else None
+                cookie_file_path = (
+                    "/tmp/cookies.txt" if os.path.exists("/tmp/cookies.txt") else None
+                )
 
                 ydl_opts_video = {
                     "format": "best[filesize<45M][height<=480]/best[filesize<45M]/best[height<=720]/best",
@@ -235,9 +261,10 @@ def handle_message(message):
                         width=720,
                         height=1280,
                         caption=(
-                            "✅ វីដេអូ Facebook មកហើយ!\n\n"
+                            f"{CHECK_EMOJI} វីដេអូ Facebook មកហើយ!\n\n"
                             "Downloaded via: @badking_downloader_bot"
                         ),
+                        parse_mode="HTML",
                     )
 
                 last_bot_messages[chat_id] = sent_video.message_id
