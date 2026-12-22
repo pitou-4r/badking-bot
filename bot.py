@@ -1,5 +1,6 @@
 import os
 import shutil
+import time
 
 os.system("pip install --upgrade yt-dlp")
 os.system("yt-dlp -U")
@@ -14,9 +15,14 @@ except Exception as e:
     print(f"Cookie copy error: {e}")
 
 import telebot
+from telebot import apihelper
 from flask import Flask, request
 import yt_dlp
 import requests
+
+# បង្កើន timeout សម្រាប់ការ upload វីដេអូទៅ Telegram
+apihelper.CONNECT_TIMEOUT = 30
+apihelper.READ_TIMEOUT = 120
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 bot = telebot.TeleBot(TOKEN, threaded=False)
@@ -28,13 +34,56 @@ WEBHOOK_URL = f"{RENDER_URL}/{TOKEN}"
 bot.remove_webhook()
 bot.set_webhook(url=WEBHOOK_URL)
 
-# ដាក់ Custom Emoji ID របស់អ្នកនៅត្រង់នេះ (យកពី bot ឆែក emoji id លើ Telegram)
 CUSTOM_CHECK_EMOJI_ID = "5368324170671202286"
 CHECK_EMOJI = f'<tg-emoji emoji-id="{CUSTOM_CHECK_EMOJI_ID}">✅</tg-emoji>'
 
-# Global storage សម្រាប់រក្សាទុក Link MP3 និង message_id តាម chat_id
 temp_music_storage = {}
 last_bot_messages = {}
+
+
+def download_file_stream(url, out_path, headers, timeout=60):
+    with requests.get(url, headers=headers, stream=True, timeout=timeout) as r:
+        r.raise_for_status()
+        with open(out_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 256):
+                if chunk:
+                    f.write(chunk)
+
+
+def send_video_with_retry(chat_id, video_path, fallback_url, caption, reply_markup=None, retries=2):
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            with open(video_path, "rb") as video:
+                return bot.send_video(
+                    chat_id,
+                    video,
+                    supports_streaming=True,
+                    width=720,
+                    height=1280,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                    timeout=180,
+                )
+        except Exception as e:
+            last_err = e
+            time.sleep(2 * (attempt + 1))
+
+    # Fallback: សាកផ្ញើតាម URL ផ្ទាល់ បើ upload ពី Render នៅតែ timeout
+    if fallback_url:
+        return bot.send_video(
+            chat_id,
+            fallback_url,
+            supports_streaming=True,
+            width=720,
+            height=1280,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+            timeout=120,
+        )
+    raise last_err
 
 
 @app.route("/")
@@ -65,17 +114,13 @@ def callback_query(call):
             bot.answer_callback_query(call.id, "🎵 កំពុងទាញយក MP3...")
 
             headers = {"User-Agent": "Mozilla/5.0"}
-            music_resp = requests.get(music_url, headers=headers, timeout=20)
-            with open("music.mp3", "wb") as f:
-                f.write(music_resp.content)
+            download_file_stream(music_url, "music.mp3", headers, timeout=60)
 
-            # លុបវីដេអូចោល ពេលអ្នកប្រើប្រាស់ចុចប៊ូតុង Open Music
             try:
                 bot.delete_message(chat_id, msg_id)
             except Exception:
                 pass
 
-            # ផ្ញើបទចម្រៀង MP3 ជំនួសកន្លែងវីដេអូ
             with open("music.mp3", "rb") as audio:
                 bot.send_audio(
                     chat_id,
@@ -86,6 +131,7 @@ def callback_query(call):
                     ),
                     parse_mode="HTML",
                     title="TikTok Audio",
+                    timeout=120,
                 )
 
             if os.path.exists("music.mp3"):
@@ -138,10 +184,10 @@ def handle_message(message):
                 api_res = requests.get(
                     f"https://www.tikwm.com/api/?url={target_url}",
                     headers=headers,
-                    timeout=15,
+                    timeout=30,
                 ).json()
 
-                if "data" in api_res:
+                if "data" in api_res and api_res["data"]:
                     data = api_res["data"]
 
                     # ករណីជារូបភាព TikTok (Photo Slides)
@@ -157,12 +203,8 @@ def handle_message(message):
                         downloaded_files = []
 
                         for i, img_url in enumerate(image_urls[:10]):
-                            img_resp = requests.get(
-                                img_url, headers=headers, timeout=15
-                            )
                             file_name = f"temp_img_{i}.jpg"
-                            with open(file_name, "wb") as f:
-                                f.write(img_resp.content)
+                            download_file_stream(img_url, file_name, headers, timeout=30)
                             downloaded_files.append(file_name)
 
                             with open(file_name, "rb") as photo:
@@ -183,7 +225,7 @@ def handle_message(message):
                                         telebot.types.InputMediaPhoto(photo_bytes)
                                     )
 
-                        bot.send_media_group(chat_id, media_group)
+                        bot.send_media_group(chat_id, media_group, timeout=120)
 
                         for f in downloaded_files:
                             if os.path.exists(f):
@@ -194,14 +236,12 @@ def handle_message(message):
 
                     # ករណីជាវីដេអូ TikTok
                     elif "play" in data:
-                        video_download_url = data.get("hdplay") or data["play"]
+                        video_download_url = data.get("play") or data.get("hdplay")
                         music_url = data.get("music", "")
 
-                        vid_resp = requests.get(
-                            video_download_url, headers=headers, timeout=20
+                        download_file_stream(
+                            video_download_url, "tiktok_video.mp4", headers, timeout=90
                         )
-                        with open("tiktok_video.mp4", "wb") as f:
-                            f.write(vid_resp.content)
 
                         markup = None
                         if music_url:
@@ -212,20 +252,17 @@ def handle_message(message):
                                 )
                             )
 
-                        with open("tiktok_video.mp4", "rb") as video:
-                            sent_video = bot.send_video(
-                                chat_id,
-                                video,
-                                supports_streaming=True,
-                                width=720,
-                                height=1280,
-                                caption=(
-                                    f"{CHECK_EMOJI} វីដេអូ TikTok មកហើយ!\n\n"
-                                    "Downloaded via: @badking_downloader_bot"
-                                ),
-                                parse_mode="HTML",
-                                reply_markup=markup,
-                            )
+                        caption = (
+                            f"{CHECK_EMOJI} វីដេអូ TikTok មកហើយ!\n\n"
+                            "Downloaded via: @badking_downloader_bot"
+                        )
+                        sent_video = send_video_with_retry(
+                            chat_id,
+                            "tiktok_video.mp4",
+                            video_download_url,
+                            caption,
+                            reply_markup=markup,
+                        )
 
                         temp_music_storage[sent_video.message_id] = music_url
                         last_bot_messages[chat_id] = sent_video.message_id
@@ -253,19 +290,16 @@ def handle_message(message):
                 with yt_dlp.YoutubeDL(ydl_opts_video) as ydl:
                     ydl.download([target_url])
 
-                with open("video.mp4", "rb") as video:
-                    sent_video = bot.send_video(
-                        chat_id,
-                        video,
-                        supports_streaming=True,
-                        width=720,
-                        height=1280,
-                        caption=(
-                            f"{CHECK_EMOJI} វីដេអូ Facebook មកហើយ!\n\n"
-                            "Downloaded via: @badking_downloader_bot"
-                        ),
-                        parse_mode="HTML",
-                    )
+                caption = (
+                    f"{CHECK_EMOJI} វីដេអូ Facebook មកហើយ!\n\n"
+                    "Downloaded via: @badking_downloader_bot"
+                )
+                sent_video = send_video_with_retry(
+                    chat_id,
+                    "video.mp4",
+                    None,
+                    caption,
+                )
 
                 last_bot_messages[chat_id] = sent_video.message_id
 
@@ -275,6 +309,12 @@ def handle_message(message):
                 bot.delete_message(chat_id, sent_msg.message_id)
 
         except Exception as e:
+            for tmp in ("tiktok_video.mp4", "video.mp4", "music.mp3"):
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except Exception:
+                        pass
             bot.edit_message_text(
                 f"❌ មានបញ្ហា: {str(e)}", chat_id, sent_msg.message_id
             )
