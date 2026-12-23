@@ -33,8 +33,7 @@ RENDER_URL = os.getenv(
 ).rstrip("/")
 WEBHOOK_URL = f"{RENDER_URL}/{TOKEN}"
 
-CUSTOM_CHECK_EMOJI_ID = "5368324170671202286"
-CHECK_EMOJI = f'<tg-emoji emoji-id="{CUSTOM_CHECK_EMOJI_ID}">✅</tg-emoji>'
+CHECK_EMOJI = "✅"
 
 temp_music_storage = {}
 last_bot_messages = {}
@@ -75,7 +74,6 @@ def send_video_with_retry(
                     width=720,
                     height=1280,
                     caption=caption,
-                    parse_mode="HTML",
                     reply_markup=reply_markup,
                     timeout=180,
                 )
@@ -92,7 +90,6 @@ def send_video_with_retry(
             width=720,
             height=1280,
             caption=caption,
-            parse_mode="HTML",
             reply_markup=reply_markup,
             timeout=120,
         )
@@ -162,7 +159,6 @@ def callback_query(call):
                         f"{CHECK_EMOJI} តន្ត្រី TikTok មកហើយ!\n\n"
                         "Downloaded via: @badking_downloader_bot"
                     ),
-                    parse_mode="HTML",
                     title="TikTok Audio",
                     timeout=120,
                 )
@@ -262,7 +258,6 @@ def handle_message(message):
                                             f"{CHECK_EMOJI} រូបភាព TikTok មកហើយ!\n\n"
                                             "Downloaded via: @badking_downloader_bot"
                                         ),
-                                        parse_mode="HTML",
                                     )
                                 )
                             else:
