@@ -28,7 +28,9 @@ if not TOKEN:
 bot = telebot.TeleBot(TOKEN, threaded=False)
 app = Flask(__name__)
 
-RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "https://badking-bot.onrender.com").rstrip("/")
+RENDER_URL = os.getenv(
+    "RENDER_EXTERNAL_URL", "https://badking-bot.onrender.com"
+).rstrip("/")
 WEBHOOK_URL = f"{RENDER_URL}/{TOKEN}"
 
 CUSTOM_CHECK_EMOJI_ID = "5368324170671202286"
@@ -36,6 +38,8 @@ CHECK_EMOJI = f'<tg-emoji emoji-id="{CUSTOM_CHECK_EMOJI_ID}">✅</tg-emoji>'
 
 temp_music_storage = {}
 last_bot_messages = {}
+active_jobs = set()
+jobs_lock = threading.Lock()
 
 
 def ensure_webhook():
@@ -57,7 +61,9 @@ def download_file_stream(url, out_path, headers, timeout=60):
                     f.write(chunk)
 
 
-def send_video_with_retry(chat_id, video_path, fallback_url, caption, reply_markup=None, retries=2):
+def send_video_with_retry(
+    chat_id, video_path, fallback_url, caption, reply_markup=None, retries=2
+):
     last_err = None
     for attempt in range(retries + 1):
         try:
@@ -75,6 +81,7 @@ def send_video_with_retry(chat_id, video_path, fallback_url, caption, reply_mark
                 )
         except Exception as e:
             last_err = e
+            print(f"send_video retry {attempt + 1} error: {e}")
             time.sleep(2 * (attempt + 1))
 
     if fallback_url:
@@ -95,6 +102,11 @@ def send_video_with_retry(chat_id, video_path, fallback_url, caption, reply_mark
 @app.route("/")
 def index():
     return "Bot is running!", 200
+
+
+@app.route("/health")
+def health():
+    return {"status": "ok", "active_jobs": len(active_jobs)}, 200
 
 
 @app.route("/setwebhook")
@@ -125,16 +137,16 @@ def webhook():
 
 @bot.callback_query_handler(func=lambda call: call.data == "get_music")
 def callback_query(call):
-    try:
-        msg_id = call.message.message_id
-        chat_id = call.message.chat.id
+    msg_id = call.message.message_id
+    chat_id = call.message.chat.id
+    mp3_path = f"music_{chat_id}_{msg_id}.mp3"
 
+    try:
         if msg_id in temp_music_storage:
             music_url = temp_music_storage[msg_id]
             bot.answer_callback_query(call.id, "🎵 កំពុងទាញយក MP3...")
 
             headers = {"User-Agent": "Mozilla/5.0"}
-            mp3_path = f"music_{chat_id}_{msg_id}.mp3"
             download_file_stream(music_url, mp3_path, headers, timeout=60)
 
             try:
@@ -155,21 +167,28 @@ def callback_query(call):
                     timeout=120,
                 )
 
-            if os.path.exists(mp3_path):
-                os.remove(mp3_path)
-
             temp_music_storage.pop(msg_id, None)
         else:
             bot.answer_callback_query(
                 call.id, "❌ រកមិនឃើញតន្ត្រីសម្រាប់វីដេអូនេះទេ!", show_alert=True
             )
     except Exception as e:
-        bot.answer_callback_query(call.id, f"❌ មានបញ្ហា: {str(e)}", show_alert=True)
+        print(f"Callback error: {e}")
+        try:
+            bot.answer_callback_query(call.id, f"❌ មានបញ្ហា: {str(e)}", show_alert=True)
+        except Exception:
+            pass
+    finally:
+        if os.path.exists(mp3_path):
+            try:
+                os.remove(mp3_path)
+            except Exception:
+                pass
 
 
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
-    text = message.text or ""
+    text = (message.text or "").strip()
     chat_id = message.chat.id
 
     if (
@@ -178,6 +197,12 @@ def handle_message(message):
         or "facebook.com" in text
         or "fb.watch" in text
     ):
+        job_key = (chat_id, text)
+        with jobs_lock:
+            if job_key in active_jobs:
+                return
+            active_jobs.add(job_key)
+
         if chat_id in last_bot_messages:
             old_msg_id = last_bot_messages[chat_id]
             try:
@@ -189,6 +214,7 @@ def handle_message(message):
 
         vid_path = f"tiktok_{chat_id}_{message.message_id}.mp4"
         fb_path = f"fb_{chat_id}_{message.message_id}.mp4"
+        downloaded_files = []
 
         try:
             headers = {
@@ -199,8 +225,9 @@ def handle_message(message):
                 )
             }
 
-            target_url = text.strip()
+            target_url = text
 
+            # ១. ករណីជា Link TikTok
             if "tiktok.com" in target_url or "vt.tiktok.com" in target_url:
                 api_res = requests.get(
                     f"https://www.tikwm.com/api/?url={target_url}",
@@ -210,6 +237,7 @@ def handle_message(message):
 
                 data = api_res.get("data") or {}
 
+                # Photo Slides
                 if data.get("images"):
                     image_urls = data["images"]
                     bot.edit_message_text(
@@ -219,8 +247,6 @@ def handle_message(message):
                     )
 
                     media_group = []
-                    downloaded_files = []
-
                     for i, img_url in enumerate(image_urls[:10]):
                         file_name = f"temp_img_{chat_id}_{message.message_id}_{i}.jpg"
                         download_file_stream(img_url, file_name, headers, timeout=30)
@@ -240,22 +266,26 @@ def handle_message(message):
                                     )
                                 )
                             else:
-                                media_group.append(telebot.types.InputMediaPhoto(photo_bytes))
+                                media_group.append(
+                                    telebot.types.InputMediaPhoto(photo_bytes)
+                                )
 
                     bot.send_media_group(chat_id, media_group, timeout=120)
 
-                    for f in downloaded_files:
-                        if os.path.exists(f):
-                            os.remove(f)
-
-                    bot.delete_message(chat_id, sent_msg.message_id)
+                    try:
+                        bot.delete_message(chat_id, sent_msg.message_id)
+                    except Exception:
+                        pass
                     return
 
+                # Video
                 if data.get("play") or data.get("hdplay"):
                     video_download_url = data.get("play") or data.get("hdplay")
                     music_url = data.get("music", "")
 
-                    download_file_stream(video_download_url, vid_path, headers, timeout=90)
+                    download_file_stream(
+                        video_download_url, vid_path, headers, timeout=90
+                    )
 
                     markup = None
                     if music_url:
@@ -281,12 +311,15 @@ def handle_message(message):
                     temp_music_storage[sent_video.message_id] = music_url
                     last_bot_messages[chat_id] = sent_video.message_id
 
-                    if os.path.exists(vid_path):
-                        os.remove(vid_path)
-
-                    bot.delete_message(chat_id, sent_msg.message_id)
+                    try:
+                        bot.delete_message(chat_id, sent_msg.message_id)
+                    except Exception:
+                        pass
                     return
 
+                raise RuntimeError("មិនអាចទាញទិន្នន័យ TikTok បានទេ")
+
+            # ២. ករណី Facebook Video / Reels
             elif "facebook.com" in target_url or "fb.watch" in target_url:
                 cookie_file_path = (
                     "/tmp/cookies.txt" if os.path.exists("/tmp/cookies.txt") else None
@@ -310,24 +343,28 @@ def handle_message(message):
                 sent_video = send_video_with_retry(chat_id, fb_path, None, caption)
                 last_bot_messages[chat_id] = sent_video.message_id
 
-                if os.path.exists(fb_path):
-                    os.remove(fb_path)
-
-                bot.delete_message(chat_id, sent_msg.message_id)
+                try:
+                    bot.delete_message(chat_id, sent_msg.message_id)
+                except Exception:
+                    pass
 
         except Exception as e:
-            for tmp in (vid_path, fb_path):
-                if os.path.exists(tmp):
-                    try:
-                        os.remove(tmp)
-                    except Exception:
-                        pass
+            print(f"handle_message error: {e}")
             try:
                 bot.edit_message_text(
                     f"❌ មានបញ្ហា: {str(e)}", chat_id, sent_msg.message_id
                 )
             except Exception:
                 pass
+        finally:
+            for tmp in [vid_path, fb_path, *downloaded_files]:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except Exception:
+                        pass
+            with jobs_lock:
+                active_jobs.discard(job_key)
     else:
         bot.reply_to(
             message,
