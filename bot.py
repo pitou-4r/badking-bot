@@ -3,14 +3,13 @@ import shutil
 import threading
 import time
 
-# ចម្លង Cookie សម្រាប់ Facebook ពេល Bot ចាប់ផ្តើម
 try:
     if os.path.exists("/etc/secrets/cookies.txt"):
         shutil.copy("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
     elif os.path.exists("cookies.txt"):
         shutil.copy("cookies.txt", "/tmp/cookies.txt")
 except Exception as e:
-    print(f"Cookie copy error: {e}")
+    print(f"Cookie copy error: {e}", flush=True)
 
 import telebot
 from telebot import apihelper
@@ -44,11 +43,15 @@ jobs_lock = threading.Lock()
 def ensure_webhook():
     try:
         info = bot.get_webhook_info()
+        print(
+            f"Webhook info: url={info.url} pending={info.pending_update_count} last_err={info.last_error_message}",
+            flush=True,
+        )
         if info.url != WEBHOOK_URL:
             bot.set_webhook(url=WEBHOOK_URL, drop_pending_updates=False)
-            print(f"Webhook set to {WEBHOOK_URL}")
+            print(f"Webhook set to {WEBHOOK_URL}", flush=True)
     except Exception as e:
-        print(f"Webhook init error: {e}")
+        print(f"Webhook init error: {e}", flush=True)
 
 
 def download_file_stream(url, out_path, headers, timeout=60):
@@ -79,7 +82,7 @@ def send_video_with_retry(
                 )
         except Exception as e:
             last_err = e
-            print(f"send_video retry {attempt + 1} error: {e}")
+            print(f"send_video retry {attempt + 1} error: {e}", flush=True)
             time.sleep(2 * (attempt + 1))
 
     if fallback_url:
@@ -119,13 +122,14 @@ def set_webhook_route():
 def webhook():
     if request.headers.get("content-type") == "application/json":
         raw = request.get_data().decode("utf-8")
+        print("Webhook POST received", flush=True)
 
         def _process():
             try:
                 update = telebot.types.Update.de_json(raw)
                 bot.process_new_updates([update])
             except Exception as e:
-                print(f"Update process error: {e}")
+                print(f"Update process error: {e}", flush=True)
 
         threading.Thread(target=_process, daemon=True).start()
         return "", 200
@@ -169,7 +173,7 @@ def callback_query(call):
                 call.id, "❌ រកមិនឃើញតន្ត្រីសម្រាប់វីដេអូនេះទេ!", show_alert=True
             )
     except Exception as e:
-        print(f"Callback error: {e}")
+        print(f"Callback error: {e}", flush=True)
         try:
             bot.answer_callback_query(call.id, f"❌ មានបញ្ហា: {str(e)}", show_alert=True)
         except Exception:
@@ -196,6 +200,7 @@ def handle_message(message):
         job_key = (chat_id, text)
         with jobs_lock:
             if job_key in active_jobs:
+                print(f"Skip duplicate job: {job_key}", flush=True)
                 return
             active_jobs.add(job_key)
 
@@ -206,7 +211,11 @@ def handle_message(message):
             except Exception:
                 pass
 
-        sent_msg = bot.reply_to(message, "⏳ កំពុងទាញយក... សូមរង់ចាំបន្តិច!")
+        sent_msg = None
+        try:
+            sent_msg = bot.reply_to(message, "⏳ កំពុងទាញយក... សូមរង់ចាំបន្តិច!")
+        except Exception as e:
+            print(f"reply_to error: {e}", flush=True)
 
         vid_path = f"tiktok_{chat_id}_{message.message_id}.mp4"
         fb_path = f"fb_{chat_id}_{message.message_id}.mp4"
@@ -225,22 +234,31 @@ def handle_message(message):
 
             # ១. ករណីជា Link TikTok
             if "tiktok.com" in target_url or "vt.tiktok.com" in target_url:
-                api_res = requests.get(
-                    f"https://www.tikwm.com/api/?url={target_url}",
-                    headers=headers,
-                    timeout=30,
-                ).json()
-
-                data = api_res.get("data") or {}
+                data = {}
+                try:
+                    resp = requests.get(
+                        "https://www.tikwm.com/api/",
+                        params={"url": target_url},
+                        headers=headers,
+                        timeout=25,
+                    )
+                    resp.raise_for_status()
+                    data = (resp.json() or {}).get("data") or {}
+                except Exception as e:
+                    print(f"tikwm error: {e}", flush=True)
 
                 # Photo Slides
                 if data.get("images"):
                     image_urls = data["images"]
-                    bot.edit_message_text(
-                        "📸 កំពុងទាញយករូបភាព TikTok...",
-                        chat_id,
-                        sent_msg.message_id,
-                    )
+                    if sent_msg:
+                        try:
+                            bot.edit_message_text(
+                                "📸 កំពុងទាញយករូបភាព TikTok...",
+                                chat_id,
+                                sent_msg.message_id,
+                            )
+                        except Exception:
+                            pass
 
                     media_group = []
                     for i, img_url in enumerate(image_urls[:10]):
@@ -267,52 +285,63 @@ def handle_message(message):
 
                     bot.send_media_group(chat_id, media_group, timeout=120)
 
-                    try:
-                        bot.delete_message(chat_id, sent_msg.message_id)
-                    except Exception:
-                        pass
+                    if sent_msg:
+                        try:
+                            bot.delete_message(chat_id, sent_msg.message_id)
+                        except Exception:
+                            pass
                     return
 
-                # Video
-                if data.get("play") or data.get("hdplay"):
-                    video_download_url = data.get("play") or data.get("hdplay")
-                    music_url = data.get("music", "")
+                # Video via tikwm
+                video_download_url = data.get("play") or data.get("hdplay")
+                music_url = data.get("music", "")
 
+                if video_download_url:
                     download_file_stream(
                         video_download_url, vid_path, headers, timeout=90
                     )
+                else:
+                    # Fallback via yt-dlp
+                    ydl_opts_tiktok = {
+                        "format": "best[filesize<45M]/best",
+                        "outtmpl": vid_path,
+                        "quiet": True,
+                        "nocheckcertificate": True,
+                        "http_headers": headers,
+                    }
+                    with yt_dlp.YoutubeDL(ydl_opts_tiktok) as ydl:
+                        ydl.download([target_url])
 
-                    markup = None
-                    if music_url:
-                        markup = telebot.types.InlineKeyboardMarkup()
-                        markup.add(
-                            telebot.types.InlineKeyboardButton(
-                                "🎵 Open Music", callback_data="get_music"
-                            )
+                markup = None
+                if music_url:
+                    markup = telebot.types.InlineKeyboardMarkup()
+                    markup.add(
+                        telebot.types.InlineKeyboardButton(
+                            "🎵 Open Music", callback_data="get_music"
                         )
-
-                    caption = (
-                        f"{CHECK_EMOJI} វីដេអូ TikTok មកហើយ!\n\n"
-                        "Downloaded via: @badking_downloader_bot"
-                    )
-                    sent_video = send_video_with_retry(
-                        chat_id,
-                        vid_path,
-                        video_download_url,
-                        caption,
-                        reply_markup=markup,
                     )
 
-                    temp_music_storage[sent_video.message_id] = music_url
-                    last_bot_messages[chat_id] = sent_video.message_id
+                caption = (
+                    f"{CHECK_EMOJI} វីដេអូ TikTok មកហើយ!\n\n"
+                    "Downloaded via: @badking_downloader_bot"
+                )
+                sent_video = send_video_with_retry(
+                    chat_id,
+                    vid_path,
+                    video_download_url,
+                    caption,
+                    reply_markup=markup,
+                )
 
+                temp_music_storage[sent_video.message_id] = music_url
+                last_bot_messages[chat_id] = sent_video.message_id
+
+                if sent_msg:
                     try:
                         bot.delete_message(chat_id, sent_msg.message_id)
                     except Exception:
                         pass
-                    return
-
-                raise RuntimeError("មិនអាចទាញទិន្នន័យ TikTok បានទេ")
+                return
 
             # ២. ករណី Facebook Video / Reels
             elif "facebook.com" in target_url or "fb.watch" in target_url:
@@ -338,17 +367,20 @@ def handle_message(message):
                 sent_video = send_video_with_retry(chat_id, fb_path, None, caption)
                 last_bot_messages[chat_id] = sent_video.message_id
 
-                try:
-                    bot.delete_message(chat_id, sent_msg.message_id)
-                except Exception:
-                    pass
+                if sent_msg:
+                    try:
+                        bot.delete_message(chat_id, sent_msg.message_id)
+                    except Exception:
+                        pass
 
         except Exception as e:
-            print(f"handle_message error: {e}")
+            print(f"handle_message error: {e}", flush=True)
+            err_text = f"❌ មានបញ្ហា: {str(e)}"
             try:
-                bot.edit_message_text(
-                    f"❌ មានបញ្ហា: {str(e)}", chat_id, sent_msg.message_id
-                )
+                if sent_msg:
+                    bot.edit_message_text(err_text, chat_id, sent_msg.message_id)
+                else:
+                    bot.send_message(chat_id, err_text)
             except Exception:
                 pass
         finally:
